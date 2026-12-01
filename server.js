@@ -130,6 +130,40 @@ app.post('/v1/chat/completions', async (req, res) => {
       };
     }
 
+    if (new URL(API_BASE_URL).hostname === 'integrate.api.nvidia.com') {
+    if (MODEL === 'mistralai/mistral-large-4-1t-a52b') {
+      request.reasoning_effort =
+        ENABLE_THINKING ? 'high' : 'none';
+  
+      delete request.top_k;
+      delete request.min_p;
+      delete request.repetition_penalty;
+    }
+  
+    if (
+      MODEL.startsWith('nvidia/nemotron-3.5') ||
+      MODEL.startsWith('nvidia/nemotron-3-ultra')
+    ) {
+      request.chat_template_kwargs = {
+        enable_thinking: ENABLE_THINKING
+      };
+    }
+  
+    if (
+      MODEL === 'z-ai/glm-5.3-flash' ||
+      MODEL === 'moonshotai/kimi-k3.1-pro'
+    ) {
+      request.reasoning_effort =
+        ENABLE_THINKING ? 'high' : 'low';
+  
+      delete request.top_k;
+      delete request.min_p;
+      delete request.repetition_penalty;
+      delete request.frequency_penalty;
+      delete request.presence_penalty;
+    }
+  }  
+    
     console.log('Requested model:', MODEL);
 
     const response = await axios.post(

@@ -146,11 +146,22 @@ app.post('/v1/chat/completions', async (req, res) => {
     }
   }
 
-  request.reasoning_effort =
-    ENABLE_THINKING ? 'high' : 'none';
+const effort =
+  body.reasoning_effort ??
+  body.reasoning?.effort ??
+  body.reasoningEffort;
 
-  request.temperature = 0.5;
-  request.max_tokens = 1024;
+request.reasoning_effort =
+  ['low', 'medium', 'high'].includes(effort)
+    ? effort
+    : 'low';
+
+console.log(
+  'Received reasoning:', effort,
+  '| Applied reasoning:', request.reasoning_effort
+);
+
+
 }
   
     if (

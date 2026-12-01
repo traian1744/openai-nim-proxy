@@ -387,7 +387,7 @@ console.log('Resolved NVIDIA model:', nimModel);
       code: status
     }
   });
-}
+}});
 
 // Catch-all for unsupported endpoints
 app.all('*', (req, res) => {

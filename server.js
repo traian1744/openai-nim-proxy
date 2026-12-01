@@ -357,18 +357,37 @@ console.log('Resolved NVIDIA model:', nimModel);
       res.json(openaiResponse);
     }
 
-  } catch (error) {
-    console.error('Proxy error:', error.message);
+} catch (error) {
+  const status = error.response?.status || 500;
 
-    res.status(error.response?.status || 500).json({
-      error: {
-        message: error.message || 'Internal server error',
-        type: 'invalid_request_error',
-        code: error.response?.status || 500
-      }
-    });
-  }
-});
+  const details = error.response?.data;
+
+  const upstreamError =
+    details && typeof details.pipe !== 'function'
+      ? details
+      : null;
+
+  console.error(
+    'NVIDIA STATUS:',
+    status
+  );
+
+  console.error(
+    'NVIDIA ERROR:',
+    JSON.stringify(upstreamError)
+  );
+
+  res.status(status).json({
+    error: {
+      message:
+        upstreamError?.message ||
+        upstreamError?.error?.message ||
+        error.message,
+      type: 'invalid_request_error',
+      code: status
+    }
+  });
+}
 
 // Catch-all for unsupported endpoints
 app.all('*', (req, res) => {

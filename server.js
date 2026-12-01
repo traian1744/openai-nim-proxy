@@ -88,7 +88,16 @@ app.post('/v1/chat/completions', async (req, res) => {
     };
 
     // Forward optional generation parameters
-    const parameters = [
+  const IS_GOOGLE =
+    new URL(API_BASE_URL).hostname ===
+    'generativelanguage.googleapis.com';
+  
+  const parameters = IS_GOOGLE
+    ? [
+        'top_p',
+        'stop'
+      ]
+    : [
       'top_p',
       'top_k',
       'min_p',

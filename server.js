@@ -25,11 +25,11 @@ const ENABLE_THINKING_MODE = false; // Set to true to enable chat_template_kwarg
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'z-ai/glm-5-3-flash',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gpt-4-turbo': 'google/gemma-4-31B',
+  'gpt-4-turbo': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'gpt-4o': 'google/diffusiongemma-26b-a4b-it',
   'claude-3-opus': 'deepseek-ai/deepseek-v3.2',
   'claude-3-sonnet': 'nvidia/llama-3.1-nemotron-70b-instruct',
-  'gemini-pro': 'meta/llama-3.1-8b-instruct'
+  'gemini-pro': 'meta/llama-3.1-8b-instruct' 
 };
 
 // Add this AFTER your chat completions endpoint in server.js
@@ -37,8 +37,8 @@ const MODEL_MAPPING = {
 // 🔥 VIDEO GENERATION ENDPOINT (Text-to-Video)
 app.post('/v1/video/generation', async (req, res) => {
   try {
-    const {
-      prompt,
+    const { 
+      prompt, 
       negative_prompt = "",
       num_frames = 24,
       guidance_scale = 7.5,
@@ -59,7 +59,7 @@ app.post('/v1/video/generation', async (req, res) => {
     console.log("Sending video request to NVIDIA:", videoRequest);
 
     const response = await axios.post(
-      `${NIM_API_BASE}/video/generation`,  // ⚠ Check actual endpoint
+      `${NIM_API_BASE}/video/generation`,  // ⚠️ Check actual endpoint
       videoRequest,
       {
         headers: {
@@ -117,9 +117,9 @@ app.post('/v1/image-to-video', async (req, res) => {
 });
 
 app.get('/', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'OpenAI to NVIDIA NIM Proxy',
+  res.json({ 
+    status: 'ok', 
+    service: 'OpenAI to NVIDIA NIM Proxy', 
     reasoning_display: SHOW_REASONING,
     thinking_mode: ENABLE_THINKING_MODE
   });
@@ -127,9 +127,9 @@ app.get('/', (req, res) => {
 
 // Health check endpoint
 app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'OpenAI to NVIDIA NIM Proxy',
+  res.json({ 
+    status: 'ok', 
+    service: 'OpenAI to NVIDIA NIM Proxy', 
     reasoning_display: SHOW_REASONING,
     thinking_mode: ENABLE_THINKING_MODE
   });
@@ -383,31 +383,6 @@ app.post('/v1/chat/completions', async (req, res) => {
     res.status(error.response?.status || 500).json({
       error: {
         message: error.message || 'Internal server error',
-        type: 'invalid_request_error',
-        code: error.response?.status || 500
-      }
-    });
-  }
-});
-
-// Catch-all for unsupported endpoints
-app.all('*', (req, res) => {
-  res.status(404).json({
-    error: {
-      message: `Endpoint ${req.path} not found`,
-      type: 'invalid_request_error',
-      code: 404
-    }
-  });
-});
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
-  console.log(`Health check: http://localhost:${PORT}/health`);
-  console.log(`Reasoning display: ${SHOW_REASONING ? 'ENABLED' : 'DISABLED'}`);
-  console.log(`Thinking mode: ${ENABLE_THINKING_MODE ? 'ENABLED' : 'DISABLED'}`);
-});
-(END)
         type: 'invalid_request_error',
         code: error.response?.status || 500
       }

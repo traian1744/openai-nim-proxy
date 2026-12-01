@@ -1,459 +1,415 @@
-
+// server.js - OpenAI to NVIDIA NIM API Proxy
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 require('dotenv').config();
-
 const app = express();
 const PORT = process.env.PORT || 3000;
-const REVISION = 'mistral-fix-v1';
 
-const API_BASE_URL = (process.env.AI_BASE_URL ||
-  'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
-const API_KEY = (process.env.AI_API_KEY || process.env.NIM_API_KEY || '').trim();
-const MODEL = (process.env.AI_MODEL || '').trim();
-const PROXY_KEY = (process.env.PROXY_KEY || '').trim();
-const ENABLE_THINKING = process.env.ENABLE_THINKING === 'true';
-const MISTRAL_MINIMAL = process.env.MISTRAL_MINIMAL === 'true';
-
-const HOST = new URL(API_BASE_URL).hostname;
-const IS_NVIDIA = HOST === 'integrate.api.nvidia.com';
-const IS_GOOGLE = HOST === 'generativelanguage.googleapis.com';
-const IS_OPENROUTER = HOST === 'openrouter.ai';
-const IS_MISTRAL = IS_NVIDIA && MODEL === 'mistralai/mistral-large-4-1t-a52b';
-
+// Middleware
 app.use(cors());
 app.use(express.json({ limit: '4mb' }));
 app.use(express.static('public'));
 
-app.use('/v1', (req, res, next) => {
-  if (!API_KEY || !MODEL || !PROXY_KEY) {
-    return res.status(503).json({
-      error: { message: 'Server configuration missing' }
-    });
-  }
+// NVIDIA NIM API configuration
+const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
+const NIM_API_KEY = process.env.NIM_API_KEY;
 
-  if (req.headers.authorization !== `Bearer ${PROXY_KEY}`) {
-    return res.status(401).json({
-      error: { message: 'Invalid proxy key' }
-    });
-  }
+// 🔥 REASONING DISPLAY TOGGLE - Shows/hides reasoning in output
+const SHOW_REASONING = false; // Set to true to show reasoning with <think> tags
 
-  next();
-});
+// 🔥 THINKING MODE TOGGLE - Enables thinking for specific models that support it
+const ENABLE_THINKING_MODE = false; // Set to true to enable chat_template_kwargs thinking parameter
 
-app.get(['/', '/health'], (req, res) => {
-  res.json({
-    status: 'ok',
-    revision: REVISION,
-    provider: HOST,
-    model: MODEL,
-    thinking_mode: ENABLE_THINKING,
-    mistral_minimal: IS_MISTRAL && MISTRAL_MINIMAL
-  });
-});
+// Model mapping (adjust based on available NIM models)
+const MODEL_MAPPING = {
+  'gpt-3.5-turbo': 'z-ai/glm-5-3-flash',
+  'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
+  'gpt-4-turbo': 'google/gemma-4-31B',
+  'gpt-4o': 'google/diffusiongemma-26b-a4b-it',
+  'claude-3-opus': 'deepseek-ai/deepseek-v3.2',
+  'claude-3-sonnet': 'nvidia/llama-3.1-nemotron-70b-instruct',
+  'gemini-pro': 'meta/llama-3.1-8b-instruct'
+};
 
-app.get('/v1/models', (req, res) => {
-  res.json({
-    object: 'list',
-    data: [{
-      id: MODEL,
-      object: 'model',
-      owned_by: 'universal-proxy'
-    }]
-  });
-});
+// Add this AFTER your chat completions endpoint in server.js
 
-function badRequest(message) {
-  return Object.assign(new Error(message), { status: 400 });
-}
-
-// Text-only adaptation for Janitor + Mistral.
-// Consolidate system instructions at the beginning.
-function normalizeMistral(messages) {
-  const system = [];
-  const history = [];
-
-  for (const [i, m] of messages.entries()) {
-    if (!m || typeof m !== 'object') {
-      throw badRequest(`Invalid message at index ${i}`);
-    }
-
-    const role = m.role === 'developer' ? 'system' : m.role;
-
-    if (
-      !['system', 'user', 'assistant'].includes(role) ||
-      (m.tool_calls && (!Array.isArray(m.tool_calls) || m.tool_calls.length))
-    ) {
-      throw badRequest(
-        `Mistral text proxy: unsupported role or tool call at index ${i}`
-      );
-    }
-
-    let content = m.content;
-
-    if (Array.isArray(content)) {
-      if (!content.every(p =>
-        p && p.type === 'text' && typeof p.text === 'string'
-      )) {
-        throw badRequest(
-          `Mistral text proxy: non-text content at index ${i}`
-        );
-      }
-
-      content = content.map(p => p.text).join('');
-    }
-
-    if (content == null) content = '';
-
-    if (typeof content !== 'string') {
-      throw badRequest(`Invalid content at index ${i}`);
-    }
-
-    // Remove empty placeholders without trimming actual text.
-    if (!content.trim()) {
-      if (
-        role === 'assistant' &&
-        typeof m.reasoning_content === 'string' &&
-        m.reasoning_content.trim()
-      ) {
-        throw badRequest(
-          `Assistant message at index ${i} has reasoning but no text`
-        );
-      }
-
-      continue;
-    }
-
-    if (role === 'system') {
-      system.push(content);
-    } else {
-      const clean = { role, content };
-
-      if (
-        role === 'assistant' &&
-        typeof m.reasoning_content === 'string' &&
-        m.reasoning_content
-      ) {
-        clean.reasoning_content = m.reasoning_content;
-      }
-
-      history.push(clean);
-    }
-  }
-
-  const result = system.length
-    ? [{ role: 'system', content: system.join('\n\n') }, ...history]
-    : history;
-
-  if (!result.length) {
-    throw badRequest('No nonempty messages to send');
-  }
-
-  return result;
-}
-
-function numeric(value) {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : undefined;
-  }
-
-  if (typeof value === 'string' && value.trim() !== '') {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : undefined;
-  }
-}
-
-function inRange(target, key, value, min, max, exclusiveMin = false) {
-  const n = numeric(value);
-
-  if (
-    n !== undefined &&
-    (exclusiveMin ? n > min : n >= min) &&
-    n <= max
-  ) {
-    target[key] = n;
-  }
-}
-
-function outputLimit(body) {
-  const n = numeric(body.max_completion_tokens ?? body.max_tokens);
-
-  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
-}
-
-function buildRequest(body) {
-  if (!Array.isArray(body.messages) || !body.messages.length) {
-    throw badRequest('Invalid messages array');
-  }
-
-  const stream = body.stream === true;
-  const maxTokens = outputLimit(body);
-
-  // Mistral-specific request
-  if (IS_MISTRAL) {
-    const request = {
-      model: MODEL,
-      messages: normalizeMistral(body.messages),
-      stream
-    };
-
-    const rawEffort =
-      body.reasoning_effort ??
-      body.reasoning?.effort ??
-      body.reasoningEffort;
-
-    const effort = typeof rawEffort === 'string'
-      ? rawEffort.trim().toLowerCase()
-      : undefined;
-
-    request.reasoning_effort =
-      ['low', 'medium', 'high'].includes(effort)
-        ? effort
-        : (ENABLE_THINKING ? 'high' : 'low');
-
-    // Minimal mode isolates potentially incompatible parameters.
-    if (!MISTRAL_MINIMAL) {
-      inRange(request, 'temperature', body.temperature, 0, 2);
-      inRange(request, 'top_p', body.top_p, 0, 1, true);
-
-      if (maxTokens !== undefined && maxTokens <= 262144) {
-        request.max_tokens = maxTokens;
-      }
-    }
-
-    return request;
-  }
-
-  // Default behavior for other providers and models.
-  const request = {
-    model: MODEL,
-    messages: body.messages,
-    temperature: body.temperature ?? 0.6,
-    stream
-  };
-
-  const parameters = IS_GOOGLE
-    ? ['top_p', 'stop']
-    : [
-        'top_p',
-        'top_k',
-        'min_p',
-        'frequency_penalty',
-        'presence_penalty',
-        'repetition_penalty',
-        'stop',
-        'seed'
-      ];
-
-  for (const param of parameters) {
-    if (body[param] !== undefined) {
-      request[param] = body[param];
-    }
-  }
-
-  if (maxTokens !== undefined) {
-    request.max_tokens = maxTokens;
-  }
-
-  // OpenRouter reasoning configuration.
-  if (IS_OPENROUTER) {
-    request.reasoning = {
-      enabled: ENABLE_THINKING,
-      exclude: true
-    };
-  }
-
-  // NVIDIA Nemotron reasoning configuration.
-  if (
-    IS_NVIDIA &&
-    (
-      MODEL.startsWith('nvidia/nemotron-3.5') ||
-      MODEL.startsWith('nvidia/nemotron-3-ultra')
-    )
-  ) {
-    request.chat_template_kwargs = {
-      enable_thinking: ENABLE_THINKING
-    };
-  }
-
-  // GLM and Kimi reasoning configuration.
-  if (
-    IS_NVIDIA &&
-    [
-      'z-ai/glm-5.3-flash',
-      'moonshotai/kimi-k3.1-pro'
-    ].includes(MODEL)
-  ) {
-    request.reasoning_effort =
-      ENABLE_THINKING ? 'high' : 'low';
-
-    for (const k of [
-      'top_k',
-      'min_p',
-      'repetition_penalty',
-      'frequency_penalty',
-      'presence_penalty'
-    ]) {
-      delete request[k];
-    }
-  }
-
-  return request;
-}
-
-// Diagnostic metadata without conversation content.
-function messageSummary(messages) {
-  const roles = {};
-
-  for (const m of messages) {
-    const role = [
-      'system',
-      'user',
-      'assistant',
-      'developer',
-      'tool'
-    ].includes(m?.role) ? m.role : 'other';
-
-    roles[role] = (roles[role] || 0) + 1;
-  }
-
-  const roleSequence = messages.map(m =>
-    [
-      'system',
-      'user',
-      'assistant',
-      'developer',
-      'tool'
-    ].includes(m?.role) ? m.role : 'other'
-  );
-
-  return {
-    count: messages.length,
-    roles,
-    firstRoles: roleSequence.slice(0, 8),
-    lastRoles: roleSequence.slice(-8),
-    messageBytes: Buffer.byteLength(
-      JSON.stringify(messages),
-      'utf8'
-    )
-  };
-}
-
-// Chat completions endpoint.
-app.post('/v1/chat/completions', async (req, res) => {
+// 🔥 VIDEO GENERATION ENDPOINT (Text-to-Video)
+app.post('/v1/video/generation', async (req, res) => {
   try {
-    const request = buildRequest(req.body || {});
-    const stream = request.stream;
+    const {
+      prompt,
+      negative_prompt = "",
+      num_frames = 24,
+      guidance_scale = 7.5,
+      seed = null
+    } = req.body;
 
-    // Never log API keys, headers or conversation text.
-    console.log('Upstream request:', JSON.stringify({
-      revision: REVISION,
-      provider: HOST,
-      model: MODEL,
-      fields: Object.keys(request),
-      stream,
-      minimal: IS_MISTRAL && MISTRAL_MINIMAL,
-      reasoning_effort: request.reasoning_effort,
-      temperature: numeric(request.temperature),
-      top_p: numeric(request.top_p),
-      max_tokens: request.max_tokens,
-      incoming: messageSummary(req.body.messages),
-      outgoing: messageSummary(request.messages)
-    }));
+    // First, check if NVIDIA NIM supports video
+    // You might need a different model/endpoint
+    const videoRequest = {
+      model: "nvidia/videoldm",  // Verify this model exists
+      prompt: prompt,
+      negative_prompt: negative_prompt,
+      num_frames: num_frames,
+      guidance_scale: guidance_scale,
+      seed: seed || Math.floor(Math.random() * 1000000)
+    };
 
-    const upstream = await axios.post(
-      `${API_BASE_URL}/chat/completions`,
-      request,
+    console.log("Sending video request to NVIDIA:", videoRequest);
+
+    const response = await axios.post(
+      `${NIM_API_BASE}/video/generation`,  // ⚠ Check actual endpoint
+      videoRequest,
       {
         headers: {
-          Authorization: `Bearer ${API_KEY}`,
-          'Content-Type': 'application/json',
-          Accept: stream
-            ? 'text/event-stream'
-            : 'application/json'
-        },
-        responseType: stream ? 'stream' : 'json',
-        validateStatus: () => true,
-        timeout: 120000
+          'Authorization': `Bearer ${NIM_API_KEY}`,
+          'Content-Type': 'application/json'
+        }
       }
     );
 
-    console.log('Upstream status:', upstream.status);
-
-    res.status(upstream.status);
-
-    if (upstream.headers['retry-after']) {
-      res.setHeader(
-        'Retry-After',
-        upstream.headers['retry-after']
-      );
-    }
-
-    if (!stream) {
-      return res.json(upstream.data);
-    }
-
-    // Preserve upstream errors and successful SSE streams.
-    const contentType =
-      upstream.headers['content-type'] ||
-      (
-        upstream.status >= 400
-          ? 'application/json'
-          : 'text/event-stream'
-      );
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'no-cache');
-
-    res.on('close', () => {
-      upstream.data.destroy();
+    res.json({
+      success: true,
+      video_data: response.data.video_data || response.data.output,
+      details: response.data
     });
-
-    upstream.data.on('error', () => {
-      if (!res.writableEnded) res.end();
-    });
-
-    upstream.data.pipe(res);
 
   } catch (error) {
-    console.error(
-      'Proxy error:',
-      error.status || error.code || 'unknown'
-    );
+    console.error('Video generation error:', error.response?.data || error.message);
 
-    if (res.headersSent) {
-      return res.end();
-    }
-
-    const status =
-      error.status ||
-      error.response?.status ||
-      (error.code === 'ECONNABORTED' ? 504 : 502);
-
-    return res.status(status).json({
+    // Fallback: If NVIDIA doesn't have video, use a placeholder
+    res.status(501).json({
       error: {
-        message: error.status === 400
-          ? error.message
-          : 'Upstream request failed',
-        type: 'proxy_error'
+        message: "Video generation not available. Check if NVIDIA NIM supports video models.",
+        nvidia_error: error.response?.data?.error,
+        suggestion: "Try text-only chat for now"
       }
     });
   }
 });
 
+// 🔥 IMAGE-TO-VIDEO ENDPOINT (If available)
+app.post('/v1/image-to-video', async (req, res) => {
+  try {
+    const { image, prompt, duration = 4 } = req.body;
+
+    if (!image || !prompt) {
+      return res.status(400).json({
+        error: "Both image (base64) and prompt are required"
+      });
+    }
+
+    console.log("Image-to-video request received");
+
+    // Check if NVIDIA supports this
+    res.status(501).json({
+      error: {
+        message: "Image-to-video not yet implemented with NVIDIA NIM",
+        suggestion: "Use /v1/video/generation for text-to-video first"
+      }
+    });
+
+  } catch (error) {
+    console.error("Image-to-video error:", error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'OpenAI to NVIDIA NIM Proxy',
+    reasoning_display: SHOW_REASONING,
+    thinking_mode: ENABLE_THINKING_MODE
+  });
+});
+
+// Health check endpoint
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'OpenAI to NVIDIA NIM Proxy',
+    reasoning_display: SHOW_REASONING,
+    thinking_mode: ENABLE_THINKING_MODE
+  });
+});
+
+// List models endpoint (OpenAI compatible)
+app.get('/v1/models', (req, res) => {
+  const models = Object.keys(MODEL_MAPPING).map(model => ({
+    id: model,
+    object: 'model',
+    created: Date.now(),
+    owned_by: 'nvidia-nim-proxy'
+  }));
+
+  res.json({
+    object: 'list',
+    data: models
+  });
+});
+// IMAGE GENERATION
+app.post('/v1/images/generations', async (req,res)=>{
+
+    try {
+
+        const {
+            prompt,
+            model
+        } = req.body;
+
+
+        console.log("IMAGE REQUEST:");
+        console.log(req.body);
+
+
+console.log("ENVIANDO A NVIDIA...");
+
+const response = await fetch(
+    `https://ai.api.nvidia.com/v1/genai/${model}`,
+    {
+        method: "POST",
+        headers: {
+            Authorization: `Bearer ${NIM_API_KEY}`,
+            "Content-Type": "application/json",
+            Accept: "application/json"
+        },
+        body: JSON.stringify({
+            prompt: prompt,
+            width: 1024,
+            height: 1024,
+            seed: 0,
+            steps: 12
+        })
+    }
+);
+
+console.log("STATUS:", response.status);
+
+const responseData = await response.json();
+
+console.log("NVIDIA RESPONSE:");
+console.log(JSON.stringify(responseData, null, 2));
+
+
+        console.log("NVIDIA IMAGE RESPONSE:");
+        console.log(responseData);
+
+
+        res.json({
+            created: Math.floor(Date.now()/1000),
+            data:[
+                {
+                    b64_json: responseData.artifacts[0].base64
+                }
+            ]
+        });
+
+
+    } catch(error){
+
+        console.error(
+            "IMAGE ERROR FULL:",
+            JSON.stringify(error.response?.data || error.message, null, 2)
+        );
+
+        res.status(500).json({
+            error:error.response?.data || error.message
+        });
+    }
+
+});
+// Chat completions endpoint (main proxy)
+app.post('/v1/chat/completions', async (req, res) => {
+  try {
+    const { model, messages, temperature, max_tokens, stream } = req.body;
+
+    // Smart model selection with fallback
+    let nimModel = MODEL_MAPPING[model];
+    if (!nimModel) {
+      try {
+        await axios.post(`${NIM_API_BASE}/chat/completions`, {
+          model: model,
+          messages: [{ role: 'user', content: 'test' }],
+          max_tokens: 1
+        }, {
+          headers: { 'Authorization': `Bearer ${NIM_API_KEY}`, 'Content-Type': 'application/json' },
+          validateStatus: (status) => status < 500
+        }).then(res => {
+          if (res.status >= 200 && res.status < 300) {
+            nimModel = model;
+          }
+        });
+      } catch (e) {}
+
+      if (!nimModel) {
+        const modelLower = model.toLowerCase();
+        if (modelLower.includes('gpt-4') || modelLower.includes('claude-opus') || modelLower.includes('405b')) {
+          nimModel = 'meta/llama-3.1-405b-instruct';
+        } else if (modelLower.includes('claude') || modelLower.includes('gemini') || modelLower.includes('70b')) {
+          nimModel = 'meta/llama-3.1-70b-instruct';
+        } else {
+          nimModel = 'meta/llama-3.1-8b-instruct';
+        }
+      }
+    }
+
+    // Transform OpenAI request to NIM format
+   const nimRequest = {
+  model: nimModel,
+  messages: messages,
+  temperature: temperature ?? 0.6,
+
+  ...(Number.isSafeInteger(Number(max_tokens)) &&
+      Number(max_tokens) > 0
+    ? { max_tokens: Number(max_tokens) }
+    : {}),
+
+  // El resto del código original...
+      extra_body: ENABLE_THINKING_MODE ? { chat_template_kwargs: { thinking: true } } : undefined,
+      stream: stream || false
+    };
+
+    // Make request to NVIDIA NIM API
+    const response = await axios.post(`${NIM_API_BASE}/chat/completions`, nimRequest, {
+      headers: {
+        'Authorization': `Bearer ${NIM_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      responseType: stream ? 'stream' : 'json'
+    });
+
+    if (stream) {
+      // Handle streaming response with reasoning
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+
+      let buffer = '';
+      let reasoningStarted = false;
+
+      response.data.on('data', (chunk) => {
+        buffer += chunk.toString();
+        const lines = buffer.split('\\n');
+        buffer = lines.pop() || '';
+
+        lines.forEach(line => {
+          if (line.startsWith('data: ')) {
+            if (line.includes('[DONE]')) {
+              res.write(line + '\\n');
+              return;
+            }
+
+            try {
+              const data = JSON.parse(line.slice(6));
+              if (data.choices?.[0]?.delta) {
+                const reasoning = data.choices[0].delta.reasoning_content;
+                const content = data.choices[0].delta.content;
+
+                if (SHOW_REASONING) {
+                  let combinedContent = '';
+
+                  if (reasoning && !reasoningStarted) {
+                    combinedContent = '<think>\\n' + reasoning;
+                    reasoningStarted = true;
+                  } else if (reasoning) {
+                    combinedContent = reasoning;
+                  }
+
+                  if (content && reasoningStarted) {
+                    combinedContent += '</think>\\n\\n' + content;
+                    reasoningStarted = false;
+                  } else if (content) {
+                    combinedContent += content;
+                  }
+
+                  if (combinedContent) {
+                    data.choices[0].delta.content = combinedContent;
+                    delete data.choices[0].delta.reasoning_content;
+                  }
+                } else {
+                  if (content) {
+                    data.choices[0].delta.content = content;
+                  } else {
+                    data.choices[0].delta.content = '';
+                  }
+                  delete data.choices[0].delta.reasoning_content;
+                }
+              }
+              res.write(`data: ${JSON.stringify(data)}\\n\\n`);
+            } catch (e) {
+              res.write(line + '\\n');
+            }
+          }
+        });
+      });
+
+      response.data.on('end', () => res.end());
+      response.data.on('error', (err) => {
+        console.error('Stream error:', err);
+        res.end();
+      });
+    } else {
+      // Transform NIM response to OpenAI format with reasoning
+      const openaiResponse = {
+        id: `chatcmpl-${Date.now()}`,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: model,
+        choices: response.data.choices.map(choice => {
+          let fullContent = choice.message?.content || '';
+
+          if (SHOW_REASONING && choice.message?.reasoning_content) {
+            fullContent = '<think>\\n' + choice.message.reasoning_content + '\\n</think>\\n\\n' + fullContent;
+          }
+
+          return {
+            index: choice.index,
+            message: {
+              role: choice.message.role,
+              content: fullContent
+            },
+            finish_reason: choice.finish_reason
+          };
+        }),
+        usage: response.data.usage || {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0
+        }
+      };
+
+      res.json(openaiResponse);
+    }
+
+  } catch (error) {
+    console.error('Proxy error:', error.message);
+
+    res.status(error.response?.status || 500).json({
+      error: {
+        message: error.message || 'Internal server error',
+        type: 'invalid_request_error',
+        code: error.response?.status || 500
+      }
+    });
+  }
+});
+
+// Catch-all for unsupported endpoints
 app.all('*', (req, res) => {
   res.status(404).json({
     error: {
-      message: `Endpoint ${req.path} not found`
+      message: `Endpoint ${req.path} not found`,
+      type: 'invalid_request_error',
+      code: 404
     }
   });
 });
 
-if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Universal AI Proxy listening on ${PORT}`);
-  });
-}
-
-module.exports = app;
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
+  console.log(`Reasoning display: ${SHOW_REASONING ? 'ENABLED' : 'DISABLED'}`);
+  console.log(`Thinking mode: ${ENABLE_THINKING_MODE ? 'ENABLED' : 'DISABLED'}`);
+});

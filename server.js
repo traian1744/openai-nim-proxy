@@ -132,13 +132,26 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     if (new URL(API_BASE_URL).hostname === 'integrate.api.nvidia.com') {
     if (MODEL === 'mistralai/mistral-large-4-1t-a52b') {
-      request.reasoning_effort =
-        ENABLE_THINKING ? 'high' : 'none';
-  
-      delete request.top_k;
-      delete request.min_p;
-      delete request.repetition_penalty;
+  const allowed = [
+    'model',
+    'messages',
+    'temperature',
+    'max_tokens',
+    'stream'
+  ];
+
+  for (const key of Object.keys(request)) {
+    if (!allowed.includes(key)) {
+      delete request[key];
     }
+  }
+
+  request.reasoning_effort =
+    ENABLE_THINKING ? 'high' : 'none';
+
+  request.temperature = 0.5;
+  request.max_tokens = 1024;
+}
   
     if (
       MODEL.startsWith('nvidia/nemotron-3.5') ||

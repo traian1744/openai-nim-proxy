@@ -233,17 +233,21 @@ console.log('Resolved NVIDIA model:', nimModel);
    const nimRequest = {
   model: nimModel,
   messages: messages,
-  temperature: temperature ?? 0.6,
+  stream: stream === true
+};
 
-  ...(Number.isSafeInteger(Number(max_tokens)) &&
-      Number(max_tokens) > 0
-    ? { max_tokens: Number(max_tokens) }
-    : {}),
+if (nimModel === 'mistralai/mistral-large-4-1t-a52b') {
+  nimRequest.reasoning_effort = 'low';
+}
 
-  // El resto del código original...
-      extra_body: ENABLE_THINKING_MODE ? { chat_template_kwargs: { thinking: true } } : undefined,
-      stream: stream || false
-    };
+console.log('NVIDIA REQUEST:', {
+  model: nimRequest.model,
+  fields: Object.keys(nimRequest),
+  stream: nimRequest.stream,
+  messageCount: messages.length,
+  firstRoles: messages.slice(0, 5).map(m => m.role),
+  lastRoles: messages.slice(-5).map(m => m.role)
+});
 
     // Make request to NVIDIA NIM API
     const response = await axios.post(`${NIM_API_BASE}/chat/completions`, nimRequest, {

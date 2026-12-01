@@ -225,7 +225,10 @@ app.post('/v1/chat/completions', async (req, res) => {
   try {
     const { model, messages, temperature, max_tokens, stream } = req.body;
 
+const nimModel = MODEL_MAPPING[model] || model;
 
+console.log('Requested model:', model);
+console.log('Resolved NVIDIA model:', nimModel);
     // Transform OpenAI request to NIM format
    const nimRequest = {
   model: nimModel,

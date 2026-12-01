@@ -25,7 +25,7 @@ const ENABLE_THINKING_MODE = false; // Set to true to enable chat_template_kwarg
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'z-ai/glm-5-3-flash',
   'gpt-4': 'z-ai/glm-5-3-flash',
-  'gpt-4-turbo': 'z-ai/glm-5.3-flash',
+  'gpt-4-turbo': 'minimaxai/minimax-m3.1-flash',
   'gpt-4o': 'nvidia/nemotron-3.5-bolt-e4b',
   'claude-3-opus': 'deepseek-ai/deepseek-v3.2',
   'claude-3-sonnet': 'nvidia/llama-3.1-nemotron-70b-instruct',

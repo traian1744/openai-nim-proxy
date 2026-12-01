@@ -8,7 +8,7 @@ const PORT = process.env.PORT || 3000;
 
 // Middleware
 app.use(cors());
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json());
 app.use(express.static('public'));
 
 // NVIDIA NIM API configuration
@@ -25,7 +25,7 @@ const ENABLE_THINKING_MODE = false; // Set to true to enable chat_template_kwarg
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'z-ai/glm-5-3-flash',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gpt-4-turbo': 'mistralai/mistral-large-4-1t-a52b',
+  'gpt-4-turbo': 'google/gemma-4-31B',
   'gpt-4o': 'google/diffusiongemma-26b-a4b-it',
   'claude-3-opus': 'deepseek-ai/deepseek-v3.2',
   'claude-3-sonnet': 'nvidia/llama-3.1-nemotron-70b-instruct',
@@ -225,29 +225,45 @@ app.post('/v1/chat/completions', async (req, res) => {
   try {
     const { model, messages, temperature, max_tokens, stream } = req.body;
 
-const nimModel = MODEL_MAPPING[model] || model;
+    // Smart model selection with fallback
+    let nimModel = MODEL_MAPPING[model];
+    if (!nimModel) {
+      try {
+        await axios.post(`${NIM_API_BASE}/chat/completions`, {
+          model: model,
+          messages: [{ role: 'user', content: 'test' }],
+          max_tokens: 1
+        }, {
+          headers: { 'Authorization': `Bearer ${NIM_API_KEY}`, 'Content-Type': 'application/json' },
+          validateStatus: (status) => status < 500
+        }).then(res => {
+          if (res.status >= 200 && res.status < 300) {
+            nimModel = model;
+          }
+        });
+      } catch (e) {}
 
-console.log('Requested model:', model);
-console.log('Resolved NVIDIA model:', nimModel);
+      if (!nimModel) {
+        const modelLower = model.toLowerCase();
+        if (modelLower.includes('gpt-4') || modelLower.includes('claude-opus') || modelLower.includes('405b')) {
+          nimModel = 'meta/llama-3.1-405b-instruct';
+        } else if (modelLower.includes('claude') || modelLower.includes('gemini') || modelLower.includes('70b')) {
+          nimModel = 'meta/llama-3.1-70b-instruct';
+        } else {
+          nimModel = 'meta/llama-3.1-8b-instruct';
+        }
+      }
+    }
+
     // Transform OpenAI request to NIM format
-   const nimRequest = {
-  model: nimModel,
-  messages: messages,
-  stream: stream === true
-};
-
-if (nimModel === 'mistralai/mistral-large-4-1t-a52b') {
-  nimRequest.reasoning_effort = 'low';
-}
-
-console.log('NVIDIA REQUEST:', {
-  model: nimRequest.model,
-  fields: Object.keys(nimRequest),
-  stream: nimRequest.stream,
-  messageCount: messages.length,
-  firstRoles: messages.slice(0, 5).map(m => m.role),
-  lastRoles: messages.slice(-5).map(m => m.role)
-});
+    const nimRequest = {
+      model: nimModel,
+      messages: messages,
+      temperature: temperature || 0.6,
+      max_tokens: max_tokens || 9024,
+      extra_body: ENABLE_THINKING_MODE ? { chat_template_kwargs: { thinking: true } } : undefined,
+      stream: stream || false
+    };
 
     // Make request to NVIDIA NIM API
     const response = await axios.post(`${NIM_API_BASE}/chat/completions`, nimRequest, {
@@ -361,37 +377,43 @@ console.log('NVIDIA REQUEST:', {
       res.json(openaiResponse);
     }
 
-} catch (error) {
-  const status = error.response?.status || 500;
+  } catch (error) {
+    console.error('Proxy error:', error.message);
 
-  const details = error.response?.data;
+    res.status(error.response?.status || 500).json({
+      error: {
+        message: error.message || 'Internal server error',
+        type: 'invalid_request_error',
+        code: error.response?.status || 500
+      }
+    });
+  }
+});
 
-  const upstreamError =
-    details && typeof details.pipe !== 'function'
-      ? details
-      : null;
-
-  console.error(
-    'NVIDIA STATUS:',
-    status
-  );
-
-  console.error(
-    'NVIDIA ERROR:',
-    JSON.stringify(upstreamError)
-  );
-
-  res.status(status).json({
+// Catch-all for unsupported endpoints
+app.all('*', (req, res) => {
+  res.status(404).json({
     error: {
-      message:
-        upstreamError?.message ||
-        upstreamError?.error?.message ||
-        error.message,
+      message: `Endpoint ${req.path} not found`,
       type: 'invalid_request_error',
-      code: status
+      code: 404
     }
   });
-}});
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
+  console.log(`Reasoning display: ${SHOW_REASONING ? 'ENABLED' : 'DISABLED'}`);
+  console.log(`Thinking mode: ${ENABLE_THINKING_MODE ? 'ENABLED' : 'DISABLED'}`);
+});
+(END)
+        type: 'invalid_request_error',
+        code: error.response?.status || 500
+      }
+    });
+  }
+});
 
 // Catch-all for unsupported endpoints
 app.all('*', (req, res) => {
